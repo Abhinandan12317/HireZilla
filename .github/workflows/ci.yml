@@ -87,10 +87,10 @@ jobs:
           echo "Backend health status: $health_status"
           [ "$health_status" = "healthy" ]
 
-          published_ports=$(docker ps --filter "id=$backend_id" --format '{{.Ports}}')
-          echo "Backend published ports: ${published_ports:-<none>}"
-          if echo "$published_ports" | grep -q '4000->'; then
-            echo "ERROR: backend port 4000 must not be published in CI"
+          published_ports=$(docker inspect -f '{{json .NetworkSettings.Ports}}' "$backend_id")
+          echo "Backend port bindings: $published_ports"
+          if echo "$published_ports" | grep -q '"HostPort"'; then
+            echo "ERROR: backend port must not be published in CI"
             exit 1
           fi
 
