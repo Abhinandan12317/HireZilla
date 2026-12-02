@@ -24,58 +24,111 @@ jobs:
   docker:
     needs: checks
     runs-on: ubuntu-latest
-    environment: CI_Secrets
     steps:
       - name: Clone repo
         uses: actions/checkout@v6
 
-      - name: Create env files
-        env:
-          MONGODB_URI: ${{ secrets.MONGODB_URI }}
-          SESSION_SECRET: ${{ secrets.SESSION_SECRET }}
-          SIGNED_URL_SECRET: ${{ secrets.SIGNED_URL_SECRET }}
-          GEMINI_API_KEY_PRIMARY: ${{ secrets.GEMINI_API_KEY_PRIMARY }}
+      - name: Create env files and CI compose override
         run: |
+          SESSION_SECRET=$(openssl rand -hex 32)
+          SIGNED_URL_SECRET=$(openssl rand -hex 32)
           cat > backend/.env <<EOF
           NODE_ENV=production
           PORT=4000
           FRONTEND_URL=http://localhost:5173
-          MONGODB_URI=$MONGODB_URI
+          MONGODB_URI=mongodb://mongo:27017/hirezilla_ci
           MONGODB_DB_NAME=hirezilla_ci
           SESSION_SECRET=$SESSION_SECRET
           SIGNED_URL_SECRET=$SIGNED_URL_SECRET
-          GEMINI_API_KEY_PRIMARY=$GEMINI_API_KEY_PRIMARY
           ALLOW_LOCAL_DB_FALLBACK=false
           AUTH_PASSWORD_ENABLED=true
           AI_REQUEST_TIMEOUT_MS=25000
           AI_MAX_RETRIES=2
           EOF
+
           cat > frontend/.env <<EOF
           PORT=5173
           BACKEND_URL=http://backend:4000
           EOF
 
-      - name: Build images
-        run: docker compose build
+          cat > docker-compose.ci.yml <<'EOF'
+          services:
+            mongo:
+              image: mongo:7
+              restart: "no"
+              healthcheck:
+                test: ["CMD", "mongosh", "--quiet", "--eval", "quit(db.runCommand({ ping: 1 }).ok ? 0 : 1)"]
+                interval: 5s
+                timeout: 5s
+                retries: 10
+                start_period: 10s
 
-      - name: Start containers
-        run: docker compose up -d
-#Rectified Syntax error
-      - name: Smoke test
+            backend:
+              ports: !reset []
+              restart: "no"
+              depends_on:
+                mongo:
+                  condition: service_healthy
+
+            frontend:
+              restart: "no"
+          EOF
+
+      - name: Build images
+        run: docker compose -f docker-compose.yaml -f docker-compose.ci.yml build
+
+      - name: Start throwaway MongoDB and backend
+        run: docker compose -f docker-compose.yaml -f docker-compose.ci.yml up -d --wait mongo backend
+
+      - name: Verify backend health, DB connection, and unpublished backend port
         run: |
-          curl -fsS --retry 15 --retry-delay 10 --retry-connrefused --retry-all-errors http://localhost:5173/health
-          for i in $(seq 1 5); do
-            code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:5173/api/auth/me)
-            echo "attempt $i: api via proxy: $code"
-            if [ "$code" != "502" ] && [ "$code" != "000" ]; then exit 0; fi
-            sleep 5
-          done
-          exit 1
+          backend_id=$(docker compose -f docker-compose.yaml -f docker-compose.ci.yml ps -q backend)
+          health_status=$(docker inspect -f '{{.State.Health.Status}}' "$backend_id")
+          echo "Backend health status: $health_status"
+          [ "$health_status" = "healthy" ]
+
+          published_ports=$(docker ps --filter "id=$backend_id" --format '{{.Ports}}')
+          echo "Backend published ports: ${published_ports:-<none>}"
+          if echo "$published_ports" | grep -q '4000->'; then
+            echo "ERROR: backend port 4000 must not be published in CI"
+            exit 1
+          fi
+
+          docker compose -f docker-compose.yaml -f docker-compose.ci.yml exec -T backend node -e "
+            fetch('http://127.0.0.1:4000/api/health')
+              .then(async (r) => {
+                const body = await r.json();
+                console.log('Backend /api/health:', JSON.stringify(body));
+                if (!r.ok || body.status !== 'ok' || body.dbMode !== 'mongodb') process.exit(1);
+              })
+              .catch((err) => {
+                console.error(err);
+                process.exit(1);
+              });
+          "
+
+          docker compose -f docker-compose.yaml -f docker-compose.ci.yml exec -T mongo mongosh --quiet --eval "
+            const count = db.getSiblingDB('hirezilla_ci').users.countDocuments();
+            print('Seeded users in throwaway mongo:', count);
+            if (count < 1) quit(1);
+          "
+
+      - name: Start frontend after backend is healthy
+        run: docker compose -f docker-compose.yaml -f docker-compose.ci.yml up -d --wait frontend
+
+      - name: Smoke test frontend and proxied API
+        run: |
+          curl -fsS --retry 10 --retry-delay 3 --retry-connrefused http://localhost:5173/health | grep -q '"backendProxyConfigured":true'
+          curl -fsS --retry 10 --retry-delay 3 --retry-connrefused http://localhost:5173/api/health | grep -q '"dbMode":"mongodb"'
+          curl -fsS http://localhost:5173/api/auth/me | grep -q '"authConfig"'
+          curl -fsS http://localhost:5173/api/public/jobs | grep -q '"jobs"'
 
       - name: Logs on failure
         if: failure()
-        run: docker compose logs
+        run: docker compose -f docker-compose.yaml -f docker-compose.ci.yml logs
 
-      - name: Tear down
+      - name: Tear down and remove throwaway MongoDB
         if: always()
-        run: docker compose down
+        run: |
+          docker compose -f docker-compose.yaml -f docker-compose.ci.yml down -v --remove-orphans
+          rm -f docker-compose.ci.yml backend/.env frontend/.env
