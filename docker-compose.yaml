@@ -1,3 +1,5 @@
+# Local production-like multi-container orchestration.
+# Build context is the repository root so both Dockerfiles can access shared/.
 services:
   backend:
     image: hirezilla-backend:v1
@@ -9,6 +11,7 @@ services:
     env_file:
       - ./backend/.env
     restart: unless-stopped
+    # Wait for MongoDB connection, seeding, and initial health checks before marking ready
     healthcheck:
       test:
         [
@@ -32,6 +35,7 @@ services:
     env_file:
       - ./frontend/.env
     restart: unless-stopped
+    # Do not start the reverse-proxy frontend until the backend API passes its healthcheck
     depends_on:
       backend:
         condition: service_healthy

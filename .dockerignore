@@ -1,6 +1,9 @@
+# Root Docker ignore rules (repository root is the build context for both services)
 **/node_modules
 **/dist
 .git
+
+# Exclude local environment files so secrets and local URLs are never baked into images
 **/.env
 **/.env.*
 !**/.env.ci

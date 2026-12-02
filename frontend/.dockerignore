@@ -1,6 +1,7 @@
+# Exclude local environment files, dependencies, and build/runtime artifacts from frontend context
 .env*
+frontend/.env*
 node_modules
 dist
 .git
 data
-frontend/.env*

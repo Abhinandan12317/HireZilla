@@ -1,3 +1,4 @@
+# Exclude local environment files, dependencies, and build/runtime artifacts from backend context
 .env*
 node_modules
 dist
